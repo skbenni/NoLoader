@@ -18,26 +18,34 @@
     $: if (dialog && showModal) dialog.showModal();
   
     async function save() {
-    if (experimentalModeToken == "") return;
-      invoke("enable_experimental_mode", {
-        experimentalToken: experimentalModeToken
-      }).then(async allowed => {
-        options.experimentalModeToken = experimentalModeToken;
-        options.experimentalMode = allowed;
-        await options.store();
-        hideModal();
-        console.log(`Enabled experimental mode: ${allowed}`);
-        let existingIndex = options.accounts.findIndex(acc => acc.uuid === options.currentUuid);
-          if (options.currentUuid === null || options.accounts[existingIndex].experimentalToken === "" || options.accounts[existingIndex].noriskToken === "") {
-            return getNewTokenType();
-        }
-      }).catch(async e => {
-        options.experimentalMode = false;
-        options.experimentalModeToken = "";
-        await options.store()
-        alert(`Failed to enable experimental mode: ${e}`);
-        console.error(e);
-      })
+    if (experimentalModeToken === "") return;
+				invoke("enable_experimental_mode", {
+					experimentalToken: experimentalModeToken,
+				})
+					.then(async (allowed) => {
+						options.experimentalModeToken = experimentalModeToken;
+						options.experimentalMode = allowed;
+						await options.store();
+						hideModal();
+						console.log(`Enabled experimental mode: ${allowed}`);
+						const existingIndex = options.accounts.findIndex(
+							(acc) => acc.uuid === options.currentUuid,
+						);
+						if (
+							options.currentUuid === null ||
+							options.accounts[existingIndex].experimentalToken === "" ||
+							options.accounts[existingIndex].noriskToken === ""
+						) {
+							return getNewTokenType();
+						}
+					})
+					.catch(async (e) => {
+						options.experimentalMode = false;
+						options.experimentalModeToken = "";
+						await options.store();
+						alert(`Failed to enable experimental mode: ${e}`);
+						console.error(e);
+					});
     }
 
     async function getNewTokenType() {
@@ -47,7 +55,9 @@
       options.currentUuid = loginData.uuid;
 
       // Index des vorhandenen Objekts mit derselben UUID suchen
-      let existingIndex = options.accounts.findIndex(obj => obj.uuid === loginData.uuid);
+						const existingIndex = options.accounts.findIndex(
+							(obj) => obj.uuid === loginData.uuid,
+						);
       if (existingIndex !== -1) {
         console.debug("Replace Account");
         options.accounts[existingIndex] = {

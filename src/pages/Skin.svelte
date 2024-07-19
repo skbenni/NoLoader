@@ -5,6 +5,6 @@
 
 <TransitionWrapper>
   <div>
-    <SkinScreen></SkinScreen>
+    <SkinScreen />
   </div>
 </TransitionWrapper>

@@ -1,15 +1,25 @@
 <script>
     import { branches, currentBranchIndex } from "../../stores/branchesStore.js";
     import { launcherOptions } from "../../stores/optionsStore.js";
-    import { pop } from "svelte-spa-router";
+    import { pop, replace } from "svelte-spa-router";
     import VirtualList from "../utils/VirtualList.svelte";
     import { invoke } from "@tauri-apps/api/tauri";
+    import { onMount } from "svelte";
     import { runClient } from "../../utils/noriskUtils.js";
 
     const dontCloneDataText = "Don't clone any data";
 
-    const availableBranches = $branches.filter(b => b != $branches[$currentBranchIndex]).map(b => b == ($launcherOptions.experimentalMode ? $launcherOptions.latestDevBranch : $launcherOptions.latestBranch) ? `${b} (last played)` : b);
-    availableBranches.push(dontCloneDataText);
+    let availableBranches = [];
+
+    onMount(() => {
+        invoke("get_branches_from_folder").then(branches_from_folder => {
+            availableBranches = branches_from_folder.filter(b => b != $branches[$currentBranchIndex]).map(b => b == ($launcherOptions.experimentalMode ? $launcherOptions.latestDevBranch : $launcherOptions.latestBranch) ? `${b} (last played)` : b)
+            availableBranches.push(dontCloneDataText);
+        }).catch(err => {
+            console.error("Error getting branches", err);
+            alert("An error occurred while getting the branches: \n" + err);
+        });
+    });
 
     async function copyBranchData(branch) {
         if (branch == null) {
@@ -19,6 +29,7 @@
         }
 
         console.log("Copying data from branch", branch);
+        replace("/copy-mc-data-progress");
         invoke("copy_branch_data", { oldBranch: branch, newBranch: $branches[$currentBranchIndex] }).then(() => {
             console.log("Data copied successfully");
             pop();
@@ -46,7 +57,7 @@
                     <div class="buttons">
                         <p class="arrow">&gt;</p>
                         <!-- svelte-ignore a11y-click-events-have-key-events -->
-                        <p class:fixArrow={item == dontCloneDataText} class="cloneButton" on:click={() => copyBranchData(item.replace('(last played)', ''))}>Clone</p>
+                        <p class="cloneButton" on:click={() => copyBranchData(item.replace(' (last played)', ''))}>Clone</p>
                     </div>
                 {/if}
             </div>
@@ -123,14 +134,6 @@
         padding-left: 40px;
         transform: translateX(20px);
         transition-duration: 200ms;
-    }
-
-    .fixArrow {
-        margin-right: 15px;
-    }
-
-    .branch:hover > * > .fixArrow {
-        margin-right: 0px;
     }
 
     .cloneButton {

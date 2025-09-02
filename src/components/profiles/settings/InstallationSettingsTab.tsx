@@ -7,15 +7,13 @@ import type { MinecraftVersion } from "../../../types/minecraft";
 import { invoke } from "@tauri-apps/api/core";
 import { StatusMessage } from "../../ui/StatusMessage";
 import { useThemeStore } from "../../../store/useThemeStore";
-import { SearchInput } from "../../ui/SearchInput";
+import { SearchWithFilters } from "../../ui/SearchWithFilters";
 import { Select } from "../../ui/Select";
 import { Card } from "../../ui/Card";
 import { Checkbox } from "../../ui/Checkbox";
 import { gsap } from "gsap";
 import { cn } from "../../../lib/utils";
 import { Button } from "../../ui/buttons/Button";
-import { toast } from "react-hot-toast";
-import * as ProfileService from "../../../services/profile-service";
 
 interface InstallationSettingsTabProps {
   profile: Profile;
@@ -43,7 +41,7 @@ export function InstallationSettingsTab({
   const [isLoadingLoaderVersions, setIsLoadingLoaderVersions] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [isRepairing, setIsRepairing] = useState(false);
+
   const [resolvedLoaderVersion, setResolvedLoaderVersion] = useState<ResolvedLoaderVersion | null>(null);
   const accentColor = useThemeStore((state) => state.accentColor);
   const isBackgroundAnimationEnabled = useThemeStore(
@@ -51,7 +49,6 @@ export function InstallationSettingsTab({
   );
   const tabRef = useRef<HTMLDivElement>(null);
   const currentInstallRef = useRef<HTMLDivElement>(null);
-  const versionTypesRef = useRef<HTMLDivElement>(null);
   const versionsRef = useRef<HTMLDivElement>(null);
   const platformsRef = useRef<HTMLDivElement>(null);
   const loaderVersionRef = useRef<HTMLDivElement>(null);
@@ -106,7 +103,6 @@ export function InstallationSettingsTab({
 
       const elements = [
         currentInstallRef.current,
-        versionTypesRef.current,
         versionsRef.current,
         platformsRef.current,
       ].filter(Boolean);
@@ -150,8 +146,11 @@ export function InstallationSettingsTab({
 
   useEffect(() => {
     if (minecraftVersions.length > 0) {
+      // Convert filter value to API format (old-beta -> old_beta)
+      const apiVersionType = selectedVersionType.replace('-', '_');
+
       const filtered = minecraftVersions
-        .filter((version) => version.type === selectedVersionType)
+        .filter((version) => version.type === apiVersionType)
         .filter((version) =>
           searchQuery
             ? version.id.toLowerCase().includes(searchQuery.toLowerCase())
@@ -311,34 +310,6 @@ export function InstallationSettingsTab({
   const handleVersionTypeClick = (type: VersionType) => {
     if (selectedVersionType !== type) {
       setSelectedVersionType(type);
-      if (isBackgroundAnimationEnabled && versionTypesRef.current) {
-        const activeButton = versionTypesRef.current.querySelector(
-          `.version-type-${type}`,
-        );
-        const allButtons = versionTypesRef.current.querySelectorAll("button");
-
-        if (activeButton) {
-          gsap.to(activeButton, {
-            backgroundColor: `${accentColor.value}40`,
-            borderColor: accentColor.value,
-            color: "#ffffff",
-            duration: 0.3,
-            ease: "power2.out",
-          });
-        }
-
-        allButtons.forEach((button) => {
-          if (button !== activeButton) {
-            gsap.to(button, {
-              backgroundColor: "rgba(255,255,255,0.05)",
-              borderColor: "rgba(255,255,255,0.1)",
-              color: "rgba(255,255,255,0.7)",
-              duration: 0.3,
-              ease: "power2.out",
-            });
-          }
-        });
-      }
     }
   };
 
@@ -404,23 +375,7 @@ export function InstallationSettingsTab({
     }
   };
 
-  const handleRepair = async () => {
-    try {
-      setIsRepairing(true);
-      setError(null);
-      
-      await ProfileService.repairProfile(profile.id);
-      
-      toast.success("Profile repair completed successfully!");
-    } catch (err) {
-      console.error("Failed to repair profile:", err);
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      setError(`Failed to repair profile: ${errorMessage}`);
-      toast.error(`Failed to repair profile: ${errorMessage}`);
-    } finally {
-      setIsRepairing(false);
-    }
-  };
+
 
   const getReasonText = (reason: string): string => {
     switch (reason) {
@@ -443,77 +398,76 @@ export function InstallationSettingsTab({
 
       <div ref={currentInstallRef} className="space-y-4">
         <div>
-          <h3 className="text-3xl font-minecraft text-white mb-3 lowercase">
-            currently installed
-          </h3>
-          <Card
-            variant="flat"
-            className="p-4 flex items-center justify-between border border-white/10 bg-black/20"
-          >
-            <div className="flex items-center gap-4">
-              <div
-                className="w-12 h-12 flex items-center justify-center rounded-md border"
-                style={{
-                  backgroundColor: `${accentColor.value}30`,
-                  borderColor: `${accentColor.value}60`,
-                }}
-              >
-                <Icon icon="solar:widget-bold" className="w-7 h-7 text-white" />
-              </div>
-              <div>
-                <div className="text-2xl text-white font-minecraft tracking-wide lowercase">
-                  minecraft {editedProfile.game_version}
+          <div className="flex items-start justify-between gap-6">
+            <div className="flex-1">
+              <h3 className="text-3xl font-minecraft text-white mb-3 lowercase">
+                currently installed
+              </h3>
+              <div className="flex items-center gap-3 text-sm font-minecraft-ten">
+                {/* Minecraft Version */}
+                <div className="text-white flex items-center gap-2">
+                  <img
+                    src="/icons/minecraft.png"
+                    alt="Minecraft"
+                    className="w-4 h-4 object-contain"
+                  />
+                  <span className="font-bold">{editedProfile.game_version}</span>
                 </div>
-                <div className="text-xl text-white/70 tracking-wide lowercase">
-                  {editedProfile.loader === "vanilla"
-                    ? "vanilla"
-                    : `${editedProfile.loader} ${editedProfile.loader_version || ""}`}
+
+                <div className="w-px h-4 bg-white/30"></div>
+
+                {/* Loader Version */}
+                <div className="text-white/70 flex items-center gap-2">
+                  <img
+                    src={
+                      editedProfile.loader === "vanilla" ? "/icons/minecraft.png" :
+                      editedProfile.loader === "fabric" ? "/icons/fabric.png" :
+                      editedProfile.loader === "forge" ? "/icons/forge.png" :
+                      editedProfile.loader === "quilt" ? "/icons/quilt.png" :
+                      editedProfile.loader === "neoforge" ? "/icons/neoforge.png" :
+                      "/icons/minecraft.png"
+                    }
+                    alt={editedProfile.loader || "Vanilla"}
+                    className="w-4 h-4 object-contain"
+                  />
+                  <span>
+                    {editedProfile.loader === "vanilla"
+                      ? "Vanilla"
+                      : `${editedProfile.loader} ${editedProfile.loader_version || ""}`.trim()}
+                  </span>
                 </div>
               </div>
             </div>
-          </Card>
+
+
+          </div>
         </div>
       </div>
 
-      <div ref={versionTypesRef} className="space-y-4">
+      <div ref={versionsRef} className="space-y-4">
         <div>
-          <h3 className="text-3xl font-minecraft text-white mb-3 lowercase">
-            version type
-          </h3>
-          <div className="flex flex-wrap">
-            {["release", "snapshot", "old-beta", "old-alpha"].map((type) => (
-              <Button
-                key={type}
-                variant={selectedVersionType === type ? "default" : "ghost"}
-                size="sm"
-                className={cn(
-                  "mr-2 mb-2 text-xl version-type-" + type,
-                  selectedVersionType === type
-                    ? "bg-accent/20 border-accent text-white"
-                    : "bg-black/20 hover:bg-black/30 border-white/10 text-white/80",
-                  profile.is_standard_version && "cursor-not-allowed opacity-50"
-                )}
-                onClick={() => !profile.is_standard_version && handleVersionTypeClick(type as VersionType)}
-                disabled={profile.is_standard_version ? true : false}
-              >
-                {type}
-              </Button>
-            ))}
-          </div>
-        </div>
-
-        <div ref={versionsRef}>
           <h3 className="text-3xl font-minecraft text-white mb-3 lowercase">
             game version
           </h3>
           <div className="mb-3">
-            <SearchInput
-              value={searchQuery}
-              onChange={setSearchQuery}
+            <SearchWithFilters
+              searchValue={searchQuery}
+              onSearchChange={setSearchQuery}
               placeholder="search versions..."
-              className="w-full text-2xl py-3"
-              variant="flat"
-              disabled={profile.is_standard_version ? true : false}
+              className="w-full"
+              showSort={false}
+              showFilter={true}
+              filterOptions={[
+                { value: "release", label: "Release", icon: "solar:filter-bold" },
+                { value: "snapshot", label: "Snapshot", icon: "solar:filter-bold" },
+                { value: "old-beta", label: "Old Beta", icon: "solar:filter-bold" },
+                { value: "old-alpha", label: "Old Alpha", icon: "solar:filter-bold" },
+              ]}
+              filterValue={selectedVersionType}
+              onFilterChange={(value) => {
+                const versionType = value as VersionType;
+                handleVersionTypeClick(versionType);
+              }}
             />
           </div>
 
@@ -714,42 +668,7 @@ export function InstallationSettingsTab({
         )}
       </div>
 
-      <div className="space-y-4">
-        <div>
-          <h3 className="text-3xl font-minecraft text-white mb-3 lowercase">
-            repair profile
-          </h3>
-          <Card
-            variant="flat"
-            className="p-4 border border-white/10 bg-black/20"
-          >
-            <div className="flex flex-col space-y-3">
-              <p className="text-xs text-white/70 font-minecraft-ten tracking-wide select-none">
-                Repairs the profile installation by redownloading missing or corrupted files.
-              </p>
-              <Button
-                onClick={handleRepair}
-                disabled={isRepairing || isLoadingVersions || isLoadingLoaderVersions}
-                variant="secondary"
-                icon={
-                  isRepairing ? (
-                    <Icon
-                      icon="solar:refresh-bold"
-                      className="w-5 h-5 animate-spin text-white"
-                    />
-                  ) : (
-                    <Icon icon="solar:shield-check-bold" className="w-5 h-5 text-white" />
-                  )
-                }
-                size="md"
-                className="text-2xl w-fit"
-              >
-                {isRepairing ? "repairing..." : "repair profile"}
-              </Button>
-            </div>
-          </Card>
-        </div>
-      </div>
+
     </div>
   );
 }

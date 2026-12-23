@@ -4,7 +4,7 @@ export type StylesheetResult =
 
 const MAX_STYLESHEET_LENGTH = 2 * 1024 * 1024;
 const UNSUPPORTED_STYLESHEET_FEATURES =
-  /@import\b|url\s*\(|expression\s*\(|-moz-binding|behavior\s*:/i;
+  /@import\b|url\s*\(|expression\s*\(|-moz-binding|(?:^|[^-\w])behavior\s*:/i;
 
 export function validateModStyles(value: unknown): StylesheetResult {
   if (typeof value !== "string") {

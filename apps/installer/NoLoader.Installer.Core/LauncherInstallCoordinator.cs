@@ -31,6 +31,9 @@ public sealed class LauncherInstallCoordinator(SignedReleaseProvider? releases =
             ?? throw new NoLoaderInstallException($"No Windows x64 release is available for the {channel} channel and this installer version.");
     }
 
+    public static int CompareVersions(string left, string right) =>
+        SemanticVersion.Parse(left).CompareTo(SemanticVersion.Parse(right));
+
     public static string GetDefaultInstallDirectory() => NoLoaderInstallPaths.FindExistingLauncherDirectory() ?? string.Empty;
 
     public async Task<InstallResult> InstallAsync(
@@ -72,6 +75,8 @@ public sealed class LauncherInstallCoordinator(SignedReleaseProvider? releases =
         using var installLock = AcquireInstallLock(parent, target);
 
         var oldMarker = await InspectExistingTargetAsync(target, confirmReplaceExistingInstallation, cancellationToken).ConfigureAwait(false);
+        if (oldMarker is not null && CompareVersions(release.Version, oldMarker.Version) < 0)
+            throw new NoLoaderInstallException($"NoLoader {oldMarker.Version} is already installed and newer than {release.Version}. Uninstall it first to go back to an older version.");
         if (oldMarker?.Version == release.Version)
             status?.Report($"Repairing NoLoader Launcher {release.Version}");
 

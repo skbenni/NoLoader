@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   AlertTriangle,
@@ -22,8 +22,17 @@ import {
   type ModLifecycleState,
   type NoLoaderMod,
 } from "./NoLoaderContext";
+import {
+  DETACHED_PAGE_ACTION_EVENT,
+  DETACHED_PAGE_READY_EVENT,
+  DETACHED_PAGE_STATE_EVENT,
+  type DetachedPageAction,
+  type DetachedPageReady,
+  type DetachedPageState,
+} from "./core/detached-page";
 import type { PermissionId } from "./core/manifest";
 import { openExternalUrl } from "../services/tauri-service";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
@@ -90,7 +99,7 @@ const permissionLabels: Record<
   "system.clipboard": { label: "Read and write clipboard", description: "Access clipboard text." },
   "system.dialog": { label: "Show file and confirmation dialogs", description: "Ask the user to pick a file/folder, choose an output path, or confirm an action." },
   "system.files": { label: "Access files on this PC", description: "Read, create, modify, move, copy, and delete files using absolute paths." },
-  "system.process": { label: "Open files and applications", description: "Open files or folders with the operating system." },
+  "system.process": { label: "Run programs", description: "Start any program with your user account's rights, and open files or folders." },
   "launcher.windows": { label: "Open standalone windows", description: "Show this mod's registered pages in separate windows." },
   "launcher.clientRuntime": { label: "Run code in NoRisk Client", description: "Execute mod ES modules in the full client webview, including direct document and launcher runtime access." },
 };
@@ -720,13 +729,30 @@ export function NoLoaderExtensionPage() {
   );
 }
 
+/** Shows a page of an extension that runs in the main window. This window has no runtime of its own. */
 export function NoLoaderDetachedWindowPage() {
   const { modId = "", pageId = "" } = useParams();
-  const { mods, pages, sendAction } = useNoLoader();
-  const mod = mods.find((entry) => entry.manifest?.id === modId && entry.state === "loaded");
-  const registered = pages.find((entry) => entry.modId === modId && entry.page.id === pageId);
-  if (!registered || !mod?.manifest) return <div className="flex h-screen items-center justify-center bg-[#090d13] p-8 text-white/70">This mod page is unavailable.</div>;
-  return <div className="h-screen overflow-auto bg-[#090d13] p-6 text-white"><header className="mb-5 flex items-center justify-between border-b border-white/10 pb-3"><div><div className="text-xs text-white/40">{mod.manifest.name}</div><h1 className="text-lg font-semibold">{registered.page.title}</h1></div><button className="rounded border border-white/15 px-3 py-1 text-sm" onClick={() => void getCurrentWindow().close()}>Close</button></header><ModUiTree page={registered.page} styles={registered.styles} onAction={(action, value) => sendAction(modId, action, value)} /></div>;
+  const [state, setState] = useState<DetachedPageState | null>();
+  useEffect(() => {
+    const label = getCurrentWindow().label;
+    let active = true;
+    const subscription = listen<DetachedPageState | null>(DETACHED_PAGE_STATE_EVENT, (event) => {
+      if (active) setState(event.payload);
+    }, { target: label });
+    void subscription
+      .then(() => emitTo("main", DETACHED_PAGE_READY_EVENT, { label } satisfies DetachedPageReady))
+      .catch((error) => console.error("[NoLoader] Could not connect the extension window", error));
+    return () => {
+      active = false;
+      void subscription.then((unlisten) => unlisten()).catch(() => undefined);
+    };
+  }, []);
+  const handleAction = useCallback((action: string, value?: string | number | boolean) => {
+    void emitTo("main", DETACHED_PAGE_ACTION_EVENT, { modId, pageId, action, value } satisfies DetachedPageAction);
+  }, [modId, pageId]);
+  if (state === undefined) return <div className="h-screen bg-[#090d13]" />;
+  if (state === null) return <div className="flex h-screen items-center justify-center bg-[#090d13] p-8 text-white/70">This mod page is unavailable.</div>;
+  return <div className="h-screen overflow-auto bg-[#090d13] p-6 text-white"><header className="mb-5 flex items-center justify-between border-b border-white/10 pb-3"><div><div className="text-xs text-white/40">{state.modName}</div><h1 className="text-lg font-semibold">{state.page.title}</h1></div><button className="rounded border border-white/15 px-3 py-1 text-sm" onClick={() => void getCurrentWindow().close()}>Close</button></header><ModUiTree page={state.page} styles={state.styles} onAction={handleAction} /></div>;
 }
 
 export function NoLoaderBlankWindowPage() {

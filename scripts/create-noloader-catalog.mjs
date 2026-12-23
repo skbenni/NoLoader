@@ -1,6 +1,6 @@
-import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { stat, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 
 const version = required("NOLOADER_RELEASE_VERSION");
@@ -10,6 +10,8 @@ const upstreamCommit = required("NOLOADER_UPSTREAM_COMMIT");
 const archivePath = required("NOLOADER_RELEASE_ARCHIVE_PATH");
 const outputPath = required("NOLOADER_RELEASE_CATALOG_OUTPUT");
 const privateKeyPem = required("NOLOADER_RELEASE_SIGNING_PRIVATE_KEY_PEM");
+// Catalog that is published right now. Without it the other channel would disappear.
+const previousCatalogPath = process.env.NOLOADER_PREVIOUS_CATALOG_PATH?.trim();
 
 if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
   throw new Error("GITHUB_REPOSITORY is invalid.");
@@ -31,6 +33,11 @@ const keyId = createHash("sha256")
   .update(publicKey.export({ format: "der", type: "spki" }))
   .digest("hex");
 
+const channel = isPrerelease(version) ? "beta" : "stable";
+const otherReleases = previousCatalogPath
+  ? (await readPreviousReleases(previousCatalogPath)).filter((release) => release.channel !== channel)
+  : [];
+
 const archiveInfo = await stat(archivePath);
 const sha256 = await hashFile(archivePath);
 const generatedAtUtc = new Date();
@@ -45,7 +52,7 @@ const payload = {
   releases: [
     {
       version,
-      channel: version.includes("beta") ? "beta" : "stable",
+      channel,
       upstreamCommit,
       coreVersion: "1.0.0",
       apiVersion: "2.0.0",
@@ -60,6 +67,7 @@ const payload = {
         sizeBytes: archiveInfo.size,
       },
     },
+    ...otherReleases,
   ],
 };
 const payloadBytes = Buffer.from(JSON.stringify(payload));
@@ -81,6 +89,34 @@ function required(name) {
   const value = process.env[name]?.trim();
   if (!value) throw new Error(`${name} is required.`);
   return value;
+}
+
+async function readPreviousReleases(path) {
+  let contents;
+  try {
+    contents = await readFile(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return []; // first release
+    throw error;
+  }
+  const previous = JSON.parse(contents);
+  const previousPayload = Buffer.from(String(previous.payload), "base64");
+  if (
+    previous.keyId !== keyId ||
+    !verify("sha256", previousPayload, { key: publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(String(previous.signature), "base64"))
+  ) {
+    throw new Error("The published catalog is not signed with the release key.");
+  }
+  const { productId, releases } = JSON.parse(previousPayload.toString("utf8"));
+  if (productId !== "NoLoader.Launcher" || !Array.isArray(releases)) {
+    throw new Error("The published catalog is not a NoLoader release catalog.");
+  }
+  // Older catalogs listed every version without "beta" as stable, release candidates included.
+  return releases.map((release) => ({ ...release, channel: isPrerelease(release.version) ? "beta" : "stable" }));
+}
+
+function isPrerelease(value) {
+  return value.split("+")[0].includes("-");
 }
 
 function isSemVer(value) {

@@ -130,8 +130,10 @@ public partial class MainWindow : Window
 
     private static VerifiedLauncherRelease? GetReleaseForChannel(InstalledLauncher? installed, VerifiedLauncherRelease? stable, VerifiedLauncherRelease? beta)
     {
-        if (installed?.Channel == "beta") return beta ?? stable;
-        return stable ?? beta;
+        if (installed?.Channel != "beta") return stable ?? beta;
+        // A newer stable release replaces an older beta.
+        if (stable is null || beta is null) return beta ?? stable;
+        return LauncherInstallCoordinator.CompareVersions(stable.Version, beta.Version) > 0 ? stable : beta;
     }
 
     private async Task RefreshInstallTargetAsync()
@@ -204,10 +206,10 @@ public partial class MainWindow : Window
 
         var release = GetReleaseForChannel(_installed, _stableRelease, _betaRelease);
         if (release is null) return;
-        if (string.Equals(_installed.Version, release.Version, StringComparison.Ordinal))
+        if (LauncherInstallCoordinator.CompareVersions(release.Version, _installed.Version) <= 0)
         {
             ProgressStatusText.Text = "NoLoader is up to date";
-            ProgressDetailText.Text = $"GitHub has no newer {_installed.Channel} release than {_installed.Version}.";
+            ProgressDetailText.Text = $"GitHub has no newer release than {_installed.Version}.";
             return;
         }
 

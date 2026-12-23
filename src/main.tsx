@@ -17,9 +17,10 @@ const isOverlay = (() => {
     return false;
   }
 })();
-const isNoLoaderBlankWindow = (() => {
+// Extensions run in the main window only. Their extra windows must not start them again.
+const isNoLoaderChildWindow = (() => {
   try {
-    return getCurrentWindow().label.startsWith("noloader_") && window.location.hash.startsWith("#/noloader-blank/");
+    return getCurrentWindow().label.startsWith("noloader_") && /^#\/noloader-(?:blank|window)\//.test(window.location.hash);
   } catch {
     return false;
   }
@@ -33,7 +34,7 @@ if (isOverlay) {
 
 const render = () => ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <I18nextProvider i18n={i18n}>
-    {isOverlay ? <ClipOverlay /> : isNoLoaderBlankWindow ? <RouterProvider router={router} /> : <NoLoaderProvider><RouterProvider router={router} /></NoLoaderProvider>}
+    {isOverlay ? <ClipOverlay /> : isNoLoaderChildWindow ? <RouterProvider router={router} /> : <NoLoaderProvider><RouterProvider router={router} /></NoLoaderProvider>}
   </I18nextProvider>,
 );
 

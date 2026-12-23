@@ -33,6 +33,26 @@ const createObjectUrl = URL.createObjectURL.bind(URL);
 const revokeObjectUrl = URL.revokeObjectURL.bind(URL);
 const closeWorker = self.close.bind(self);
 
+// The worker shares the launcher's origin, so these globals would reach local files
+// (asset protocol) and launcher data without any permission. Extensions use the API instead.
+for (const name of [
+  "fetch", "XMLHttpRequest", "WebSocket", "WebSocketStream", "WebTransport", "EventSource",
+  "Worker", "SharedWorker", "importScripts", "caches", "CacheStorage", "indexedDB", "IDBFactory",
+  "BroadcastChannel", "cookieStore", "FontFace", "webkitRequestFileSystem", "webkitRequestFileSystemSync",
+  "webkitResolveLocalFileSystemURL", "webkitResolveLocalFileSystemSyncURL",
+]) {
+  for (let target = self; target; target = Object.getPrototypeOf(target)) {
+    if (target !== self && !Object.prototype.hasOwnProperty.call(target, name)) continue;
+    Object.defineProperty(target, name, { value: undefined, writable: false, configurable: false });
+  }
+}
+for (const name of ["storage", "serviceWorker", "locks"]) {
+  for (let target = self.navigator; target; target = Object.getPrototypeOf(target)) {
+    if (target !== self.navigator && !Object.prototype.hasOwnProperty.call(target, name)) continue;
+    Object.defineProperty(target, name, { value: undefined, writable: false, configurable: false });
+  }
+}
+
 function send(message) {
   if (sendToHost) sendToHost({ ...message, modId });
 }

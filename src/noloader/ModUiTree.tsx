@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type { ModPageDescriptor, ModUiNode } from "./core/ui-extension";
 
@@ -82,6 +82,48 @@ export function ModUiTree({ page, styles, onAction }: ModUiTreeProps) {
   return <div ref={hostRef} />;
 }
 
+/**
+ * The extension answers asynchronously, so a field driven directly by its value would lose
+ * keystrokes. What the user types wins while the field has focus.
+ */
+function ModTextInput({
+  node,
+  onAction,
+}: {
+  node: Extract<ModUiNode, { type: "input" }>;
+  onAction(action: string, value?: string | number | boolean): void;
+}) {
+  const [value, setValue] = useState(node.value);
+  const focused = useRef(false);
+  const pendingValue = useRef<string>();
+
+  useEffect(() => {
+    if (focused.current) pendingValue.current = node.value;
+    else setValue(node.value);
+  }, [node]);
+
+  return (
+    <input
+      value={value}
+      placeholder={node.placeholder}
+      maxLength={node.maxLength}
+      disabled={node.disabled}
+      onFocus={() => {
+        focused.current = true;
+        pendingValue.current = undefined;
+      }}
+      onBlur={() => {
+        focused.current = false;
+        if (pendingValue.current !== undefined) setValue(pendingValue.current);
+      }}
+      onChange={(event) => {
+        setValue(event.currentTarget.value);
+        onAction(node.action, event.currentTarget.value);
+      }}
+    />
+  );
+}
+
 function ModNode({
   node,
   onAction,
@@ -124,13 +166,7 @@ function ModNode({
       return (
         <label className="noloader-control">
           <span>{node.label}</span>
-          <input
-            value={node.value}
-            placeholder={node.placeholder}
-            maxLength={node.maxLength}
-            disabled={node.disabled}
-            onChange={(event) => onAction(node.action, event.currentTarget.value)}
-          />
+          <ModTextInput node={node} onAction={onAction} />
         </label>
       );
     case "select":

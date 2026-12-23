@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { readText as readClipboardText, writeText as writeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
@@ -49,6 +50,15 @@ import {
 } from "./core/ui-extension";
 import { validateModStyles } from "./core/style-extension";
 import {
+  DETACHED_PAGE_ACTION_EVENT,
+  DETACHED_PAGE_READY_EVENT,
+  DETACHED_PAGE_STATE_EVENT,
+  type DetachedPageAction,
+  type DetachedPageReady,
+  type DetachedPageState,
+} from "./core/detached-page";
+import { checkModUpdate } from "./core/update-check";
+import {
   isValidModEventName,
   MAX_MOD_EVENT_PUBLISHES_PER_SECOND,
   MAX_MOD_EVENT_SUBSCRIPTIONS,
@@ -65,6 +75,24 @@ const MAX_PAGES_PER_MOD = 32;
 const MAX_HOME_WIDGETS_PER_MOD = 8;
 const MAX_NAVIGATION_ITEMS_PER_MOD = 32;
 const MAX_GLOBAL_STYLESHEET_BYTES = 96 * 1024;
+const HEARTBEAT_INTERVAL_MS = 5_000;
+const MAX_MISSED_HEARTBEATS = 3;
+const TRUSTED_MOD_RESULT_EVENT = "noloader:trusted-mod-result";
+/** Room for JSON escaping on top of the limits the operations check themselves. */
+function apiMessageLimit(operation: string): number {
+  if (operation === "client.execute" || operation.startsWith("files.")) return 12 * 1024 * 1024;
+  if (operation === "clipboard.writeText") return 6 * 1024 * 1024;
+  if (operation === "network.request" || operation.startsWith("process.")) return 2 * 1024 * 1024;
+  return 128 * 1024;
+}
+/** Resolves once the window exists; without this a refused window would look like a success. */
+function createExtensionWindow(label: string, options: ConstructorParameters<typeof WebviewWindow>[1]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = new WebviewWindow(label, options);
+    void child.once("tauri://created", () => resolve());
+    void child.once("tauri://error", (event) => reject(new Error(`The window could not be opened: ${String(event.payload)}`)));
+  });
+}
 const clampDimension = (value: unknown, fallback: number, min: number) => typeof value === "number" && Number.isFinite(value) ? Math.min(2400, Math.max(min, Math.round(value))) : fallback;
 function validateDialogFilters(value: unknown): Array<{ name: string; extensions: string[] }> | undefined {
   if (value === undefined) return undefined;
@@ -123,6 +151,7 @@ interface NativeModDirectoryEntry {
   manifestJson: string | null;
   error: string | null;
   enabled: boolean;
+  isNew: boolean;
   trustLevel: "standard" | "high";
 }
 
@@ -188,8 +217,11 @@ interface WorkerRuntime {
   messageTimes: number[];
   hasActionHandler: boolean;
   activated: boolean;
-  lastPongAt: number;
-  heartbeatNonce?: string;
+  /** Rejects the pending activation; undefined once activation has finished. */
+  rejectReady?: (error: Error) => void;
+  /** Nonce of the ping the worker has not answered yet. */
+  pendingPing?: string;
+  missedHeartbeats: number;
   heartbeat?: ReturnType<typeof setInterval>;
   allowedLaunchTokens: Map<string, number>;
   subscribedEvents: Set<string>;
@@ -228,6 +260,8 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
   const homeWidgetRegistry = useRef(new Map<string, RegisteredModHomeWidget>());
   const globalStyleRegistry = useRef(new Map<string, HTMLStyleElement>());
   const extensionWindows = useRef(new Map<string, Set<string>>());
+  const pageWindows = useRef(new Map<string, { modId: string; pageId: string }>());
+  const declinedUpdates = useRef(new Set<string>());
   const failWorkerRef = useRef<(modId: string, message: string) => void>(
     () => undefined,
   );
@@ -265,6 +299,9 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
       void WebviewWindow.getByLabel(label).then((child) => child?.close()).catch(() => undefined);
     }
     extensionWindows.current.delete(modId);
+    for (const [label, target] of pageWindows.current) {
+      if (target.modId === modId) pageWindows.current.delete(label);
+    }
     for (const [key, entry] of pageRegistry.current) {
       if (entry.modId === modId) pageRegistry.current.delete(key);
     }
@@ -286,6 +323,7 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
     for (const [modId, runtime] of workers.current) {
       if (runtime.heartbeat) clearInterval(runtime.heartbeat);
       runtime.handle.dispose();
+      runtime.rejectReady?.(new Error("The extension was stopped."));
       clearRegistrations(modId);
     }
     workers.current.clear();
@@ -366,7 +404,11 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
           trustLevel: entry.trustLevel,
           state: !entry.enabled || safeModeActive ? "disabled" : "discovered",
           ...(!entry.enabled
-            ? { detail: "Disabled in NoLoader settings." }
+            ? {
+                detail: entry.isNew
+                  ? "New extension. Review its permissions, then enable it."
+                  : "Disabled in NoLoader settings.",
+              }
             : safeModeActive
               ? {
                   detail: snapshot.settingsError
@@ -381,14 +423,15 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
       const enabledMods = discovered.filter(
         (mod) => mod.enabled && mod.manifest && !safeModeActive,
       );
+      const runtimeCompatibility = {
+        apiVersion: NOLOADER_API_VERSION,
+        apiVersions: SUPPORTED_NOLOADER_API_VERSIONS,
+        trustedModIds: new Set(enabledMods.filter((mod) => mod.trustLevel === "high").map((mod) => mod.manifest!.id)),
+        launcherVersion: runningVersion,
+      };
       const resolution = resolveDependencies(
         enabledMods.map((mod) => mod.manifest!),
-        {
-          apiVersion: NOLOADER_API_VERSION,
-          apiVersions: SUPPORTED_NOLOADER_API_VERSIONS,
-          trustedModIds: new Set(enabledMods.filter((mod) => mod.trustLevel === "high").map((mod) => mod.manifest!.id)),
-          launcherVersion: runningVersion,
-        },
+        runtimeCompatibility,
       );
       const resolutionIssues = new Map(
         resolution.issues.map((issue) => [issue.modId, issue]),
@@ -449,13 +492,37 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
             let didInstall = false;
             if (comparison > 0 && manifest.updates?.autoInstall) {
               if (!downloadUrl) throw new Error("Automatic updates need a ZIP downloadUrl in the update feed.");
-              await invoke("noloader_install_mod_update", {
+              const updateKey = `${mod.directory}@${remote.version}`;
+              if (declinedUpdates.current.has(updateKey)) {
+                return [mod.directory, { state: "available", version: remote.version, downloadUrl, ...(changelogUrl ? { changelogUrl } : {}) }, false];
+              }
+              const prepared = await invoke<{ token: string; assets: NativeModAssets }>("noloader_prepare_mod_update", {
                 directoryName: mod.directory,
                 modId: manifest.id,
                 version: remote.version,
                 url: downloadUrl,
               });
-              didInstall = true;
+              try {
+                const { addedPermissions } = checkModUpdate({
+                  installed: manifest,
+                  manifestJson: prepared.assets.manifestJson,
+                  styles: prepared.assets.styles,
+                  runtime: runtimeCompatibility,
+                });
+                if (currentGeneration !== generation.current) return [mod.directory, { state: "checking" }, false];
+                const approved = mod.trustLevel === "high" || addedPermissions.length === 0 || await confirmDialog(
+                  `${manifest.name} ${remote.version} needs new permissions:\n\n${addedPermissions.join("\n")}\n\nInstall this update?`,
+                  { title: "Extension update", kind: "warning" },
+                );
+                if (approved) {
+                  await invoke("noloader_commit_mod_update", { token: prepared.token });
+                  didInstall = true;
+                } else {
+                  declinedUpdates.current.add(updateKey);
+                }
+              } finally {
+                if (!didInstall) await invoke("noloader_discard_mod_update", { token: prepared.token }).catch(() => undefined);
+              }
             }
             return [mod.directory, {
               state: comparison > 0 ? "available" : "current",
@@ -608,6 +675,18 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
         respond(false, undefined, "Malformed NoLoader API request.");
         return;
       }
+
+      const openExtensionWindow = async (ownerId: string, label: string, options: Parameters<typeof createExtensionWindow>[1]) => {
+        await createExtensionWindow(label, options);
+        if (currentGeneration !== generation.current || workers.current.get(ownerId) !== runtime) {
+          // The extension stopped while its window was opening.
+          await (await WebviewWindow.getByLabel(label))?.close();
+          throw new Error("The extension was stopped.");
+        }
+        const labels = extensionWindows.current.get(ownerId) ?? new Set<string>();
+        labels.add(label);
+        extensionWindows.current.set(ownerId, labels);
+      };
 
       try {
         const requirePermission = (permission: ModManifest["permissions"][number]) => {
@@ -803,12 +882,12 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
             if (!p || typeof p.id !== "string" || !/^[a-zA-Z0-9_-]{1,48}$/.test(p.id) || typeof p.title !== "string" || p.title.length > 100 || typeof p.pageId !== "string" || !pageRegistry.current.has(registrationKey(modId, p.pageId))) throw new Error("Window must reference a registered page from this extension.");
             const label = `noloader_${modId.replace(/[^a-zA-Z0-9_-]/g, "_")}_${p.id}`;
             const existing = await WebviewWindow.getByLabel(label);
-            if (existing) { await existing.setFocus(); respond(true, label); return; }
+            if (existing) { await existing.setFocus(); respond(true, p.id); return; }
             const url = new URL(window.location.href); url.hash = `#/noloader-window/${encodeURIComponent(modId)}/${encodeURIComponent(p.pageId)}`;
-            const child = new WebviewWindow(label, { url: url.toString(), title: p.title, width: clampDimension(p.width, 900, 480), height: clampDimension(p.height, 640, 320), resizable: true, focus: true });
-            child.once("tauri://error", (event) => console.error("NoLoader window error", event));
-            const labels = extensionWindows.current.get(modId) ?? new Set<string>(); labels.add(label); extensionWindows.current.set(modId, labels);
-            respond(true, label); return;
+            pageWindows.current.set(label, { modId, pageId: p.pageId });
+            try { await openExtensionWindow(modId, label, { url: url.toString(), title: p.title, width: clampDimension(p.width, 900, 480), height: clampDimension(p.height, 640, 320), resizable: true, focus: true }); }
+            catch (error) { pageWindows.current.delete(label); throw error; }
+            respond(true, p.id); return;
           }
           case "windows.open": {
             requirePermission("launcher.windows");
@@ -818,9 +897,7 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
             const existing = await WebviewWindow.getByLabel(label);
             if (existing) { await existing.setFocus(); respond(true, p.id); return; }
             const url = new URL(window.location.href); url.hash = `#/noloader-blank/${encodeURIComponent(modId)}/${encodeURIComponent(p.id)}`;
-            const child = new WebviewWindow(label, { url: url.toString(), title: p.title, width: clampDimension(p.width, 900, 480), height: clampDimension(p.height, 640, 320), resizable: true, focus: true });
-            child.once("tauri://error", (event) => console.error("NoLoader standalone window error", event));
-            const labels = extensionWindows.current.get(modId) ?? new Set<string>(); labels.add(label); extensionWindows.current.set(modId, labels);
+            await openExtensionWindow(modId, label, { url: url.toString(), title: p.title, width: clampDimension(p.width, 900, 480), height: clampDimension(p.height, 640, 320), resizable: true, focus: true });
             respond(true, p.id); return;
           }
           case "windows.close": {
@@ -1089,15 +1166,19 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
         return;
       }
       const operation = message.type === "api-request" && typeof message.operation === "string" ? message.operation : "";
-      const isLargeTransfer = operation === "client.execute" || operation.startsWith("files.");
-      const messageLimit = isLargeTransfer ? 12 * 1024 * 1024 : 128 * 1024;
+      const messageLimit = apiMessageLimit(operation);
       if (serialized.length > messageLimit) {
-        failWorkerRef.current(
-          modId,
-          isLargeTransfer
-            ? "Large file and client module API messages are limited to 12 MiB."
-            : "Worker API messages are limited to 128 KiB.",
-        );
+        const detail = `messages are limited to ${messageLimit >= 1024 * 1024 ? `${messageLimit / 1024 / 1024} MiB` : `${messageLimit / 1024} KiB`}.`;
+        if (operation) {
+          runtime.handle.postMessage({
+            type: "api-response",
+            requestId: message.requestId,
+            success: false,
+            error: `${operation} ${detail}`,
+          });
+        } else {
+          failWorkerRef.current(modId, `Worker API ${detail}`);
+        }
         return;
       }
 
@@ -1538,6 +1619,7 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
         workers.current.delete(modId);
       }
       clearRegistrations(modId);
+      runtime?.rejectReady?.(new Error(message));
       const modDirectory = runtime?.directory;
       if (modDirectory)
         updateMod(modDirectory, { state: "failed", detail: message });
@@ -1556,10 +1638,29 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
       if (!record.manifest)
         throw new Error("Mod manifest disappeared before activation.");
       if (record.trustLevel === "high") {
-        await invoke("noloader_execute_trusted_mod", {
-          modId: record.manifest.id,
+        const modId = record.manifest.id;
+        trustedMods.current.add(modId);
+        const runToken = crypto.randomUUID();
+        let stopWaiting = () => undefined as void;
+        const finished = new Promise<void>((resolve, reject) => {
+          const onResult = (event: Event) => {
+            const result = (event as CustomEvent<{ runToken: string; error?: string }>).detail;
+            if (result?.runToken !== runToken) return;
+            if (result.error) reject(new Error(result.error));
+            else resolve();
+          };
+          const timer = setTimeout(() => reject(new Error("The extension module did not finish loading within 10 seconds.")), 10_000);
+          window.addEventListener(TRUSTED_MOD_RESULT_EVENT, onResult);
+          stopWaiting = () => {
+            clearTimeout(timer);
+            window.removeEventListener(TRUSTED_MOD_RESULT_EVENT, onResult);
+          };
         });
-        trustedMods.current.add(record.manifest.id);
+        try {
+          await Promise.all([finished, invoke("noloader_execute_trusted_mod", { modId, runToken })]);
+        } finally {
+          stopWaiting();
+        }
         if (currentGeneration !== generation.current) {
           trustedMods.current.delete(record.manifest.id);
           await invoke("noloader_dispose_client_code", { modId: record.manifest.id }).catch(() => undefined);
@@ -1574,28 +1675,22 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
         messageTimes: [],
         hasActionHandler: false,
         activated: false,
-        lastPongAt: Date.now(),
+        missedHeartbeats: 0,
         allowedLaunchTokens: new Map(),
         subscribedEvents: new Set(),
         eventPublishTimes: [],
         apiRequestTimes: [],
         apiLatencySamples: [],
       };
-      let rejectReady: ((error: Error) => void) | undefined;
-      let resolveReady: (() => void) | undefined;
-      let settled = false;
+      let resolveReady: () => void = () => undefined;
       const ready = new Promise<void>((resolve, reject) => {
         resolveReady = resolve;
-        rejectReady = reject;
+        runtime.rejectReady = reject;
       });
-      const timeout = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          rejectReady?.(
-            new Error("Extension did not finish activation within 10 seconds."),
-          );
-        }
-      }, 10_000);
+      const timeout = setTimeout(
+        () => runtime.rejectReady?.(new Error("Extension did not finish activation within 10 seconds.")),
+        10_000,
+      );
 
       try {
         const handle = startModWorker(
@@ -1605,9 +1700,10 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
             if (
               message.type === "pong" &&
               typeof message.nonce === "string" &&
-              message.nonce === runtime.heartbeatNonce
+              message.nonce === runtime.pendingPing
             ) {
-              runtime.lastPongAt = Date.now();
+              runtime.pendingPing = undefined;
+              runtime.missedHeartbeats = 0;
               return;
             }
             processWorkerMessageRef.current(
@@ -1615,27 +1711,10 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
               runtime,
               currentGeneration,
             );
-            if (message.type === "ready" && !settled) {
-              settled = true;
-              resolveReady?.();
-            } else if (message.type === "error" && !settled) {
-              settled = true;
-              rejectReady?.(
-                new Error(
-                  typeof message.message === "string"
-                    ? message.message
-                    : "Extension activation failed.",
-                ),
-              );
-            }
+            // No effect if failWorker already rejected the activation.
+            if (message.type === "ready") resolveReady();
           },
-          (message) => {
-            failWorkerRef.current(record.manifest!.id, message);
-            if (!settled) {
-              settled = true;
-              rejectReady?.(new Error(message));
-            }
-          },
+          (message) => failWorkerRef.current(record.manifest!.id, message),
         );
         runtime.handle = handle;
         workers.current.set(record.manifest.id, runtime);
@@ -1649,21 +1728,27 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
         if (runtimeFailures.current.has(record.manifest.id)) {
           throw new Error("The extension reported an error during activation.");
         }
+        let lastTick = Date.now();
         runtime.heartbeat = setInterval(() => {
-          if (Date.now() - runtime.lastPongAt > 15_000) {
-            if (runtime.heartbeat) clearInterval(runtime.heartbeat);
-            runtime.heartbeat = undefined;
-            failWorkerRef.current(
-              record.manifest!.id,
-              "Extension worker stopped responding to health checks.",
-            );
+          const now = Date.now();
+          const wasSuspended = now - lastTick > HEARTBEAT_INTERVAL_MS * 2;
+          lastTick = now;
+          if (runtime.pendingPing) {
+            // After standby or timer throttling the worker had no fair chance to answer.
+            runtime.missedHeartbeats = wasSuspended ? 0 : runtime.missedHeartbeats + 1;
+            if (runtime.missedHeartbeats >= MAX_MISSED_HEARTBEATS) {
+              failWorkerRef.current(
+                record.manifest!.id,
+                "Extension worker stopped responding to health checks.",
+              );
+            }
             return;
           }
-          const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-          runtime.heartbeatNonce = nonce;
-          runtime.handle.postMessage({ type: "ping", nonce });
-        }, 5_000);
+          runtime.pendingPing = crypto.randomUUID();
+          runtime.handle.postMessage({ type: "ping", nonce: runtime.pendingPing });
+        }, HEARTBEAT_INTERVAL_MS);
       } finally {
+        runtime.rejectReady = undefined;
         clearTimeout(timeout);
       }
     },
@@ -1729,6 +1814,37 @@ export function NoLoaderProvider({ children }: { children: ReactNode }) {
     runtime.allowedLaunchTokens.set(gestureToken, now);
     runtime.handle.postMessage({ type: "action", action, value, gestureToken });
   }, []);
+
+  const sendPageState = useCallback((label: string) => {
+    const target = pageWindows.current.get(label);
+    const entry = target && pageRegistry.current.get(registrationKey(target.modId, target.pageId));
+    const manifest = target && workers.current.get(target.modId)?.manifest;
+    const state: DetachedPageState | null = entry && manifest
+      ? { modName: manifest.name, page: entry.page, styles: entry.styles }
+      : null;
+    void emitTo(label, DETACHED_PAGE_STATE_EVENT, state).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    for (const label of pageWindows.current.keys()) sendPageState(label);
+  }, [pages, sendPageState]);
+
+  useEffect(() => {
+    const target = { target: "main" };
+    const subscriptions = [
+      listen<DetachedPageReady>(DETACHED_PAGE_READY_EVENT, ({ payload }) => sendPageState(payload.label), target),
+      listen<DetachedPageAction>(DETACHED_PAGE_ACTION_EVENT, ({ payload }) => {
+        if (pageRegistry.current.has(registrationKey(payload.modId, payload.pageId))) {
+          sendAction(payload.modId, payload.action, payload.value);
+        }
+      }, target),
+    ];
+    return () => {
+      for (const subscription of subscriptions) {
+        void subscription.then((unlisten) => unlisten()).catch(() => undefined);
+      }
+    };
+  }, [sendAction, sendPageState]);
 
   useEffect(() => {
     void refresh();

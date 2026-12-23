@@ -59,6 +59,32 @@ public sealed class LauncherInstallCoordinatorTests
     }
 
     [Fact]
+    public async Task RefusesToReplaceANewerInstallation()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var stableArchive = InstallerTestFixture.CreateArchive("stable launcher");
+        var betaArchive = InstallerTestFixture.CreateArchive("beta launcher");
+        var stable = InstallerTestFixture.CreateRelease(stableArchive, "1.9.0");
+        var beta = InstallerTestFixture.CreateRelease(betaArchive, "1.10.0-beta.1", "beta");
+        using var provider = InstallerTestFixture.CreateProvider(key, [(stable, stableArchive), (beta, betaArchive)]);
+        var catalog = await provider.GetCatalogAsync(TestContext.Current.CancellationToken);
+        var target = Path.Combine(InstallerTestFixture.TemporaryDirectory(), "Launcher");
+        var coordinator = new LauncherInstallCoordinator(provider);
+        try
+        {
+            await coordinator.InstallAsync(LauncherInstallCoordinator.SelectRelease(catalog, "beta"), target, false,
+                cancellationToken: TestContext.Current.CancellationToken);
+
+            await Assert.ThrowsAsync<NoLoaderInstallException>(() => coordinator.InstallAsync(
+                LauncherInstallCoordinator.SelectRelease(catalog, "stable"), target, true,
+                cancellationToken: TestContext.Current.CancellationToken));
+
+            Assert.Equal("beta launcher", await File.ReadAllTextAsync(Path.Combine(target, "bin", "NoLoader.exe"), TestContext.Current.CancellationToken));
+        }
+        finally { DeleteParent(target); }
+    }
+
+    [Fact]
     public async Task RefusesToReplaceAnExistingLauncherFolderWithoutConfirmation()
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);

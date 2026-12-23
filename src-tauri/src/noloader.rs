@@ -26,6 +26,7 @@ const MAX_MOD_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_MANAGED_PROCESSES: usize = 32;
 const MAX_PROCESS_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_PROCESS_READ_BYTES: usize = 256 * 1024;
+const PROCESS_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const NOLOADER_EXTENSION_HOST_VERSION: &str = "0.6.30-noloader.4";
 const MAX_IMPORT_UNPACKED_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_IMPORT_ENTRIES: usize = 2_000;
@@ -64,6 +65,7 @@ struct ManagedProcessOutput {
 
 struct ManagedProcess {
     owner_id: String,
+    started_at: std::time::Instant,
     input: mpsc::Sender<Vec<u8>>,
     kill: mpsc::UnboundedSender<()>,
     output: Arc<Mutex<ManagedProcessOutput>>,
@@ -82,6 +84,8 @@ pub struct ModDirectoryEntry {
     pub manifest_json: Option<String>,
     pub error: Option<String>,
     pub enabled: bool,
+    /// The user has neither enabled nor disabled this folder yet.
+    pub is_new: bool,
     pub trust_level: String,
 }
 
@@ -208,7 +212,14 @@ pub fn noloader_execute_client_code(
 }
 
 #[tauri::command]
-pub fn noloader_execute_trusted_mod(app: AppHandle, mod_id: String) -> Result<(), String> {
+pub fn noloader_execute_trusted_mod(
+    app: AppHandle,
+    mod_id: String,
+    run_token: String,
+) -> Result<(), String> {
+    if uuid::Uuid::parse_str(&run_token).is_err() {
+        return Err("Run token is invalid.".to_string());
+    }
     if !is_valid_mod_id(&mod_id) {
         return Err("Extension ID is invalid.".to_string());
     }
@@ -255,7 +266,7 @@ pub fn noloader_execute_trusted_mod(app: AppHandle, mod_id: String) -> Result<()
     let encoded_styles = serde_json::to_string(&assets.styles)
         .map_err(|error| format!("Could not encode extension stylesheet: {error}"))?;
     let script = format!(
-        "(() => {{ const modId = {encoded_id}; const source = {encoded_source}; const styles = {encoded_styles}; const run = () => {{ if (!document.querySelector('#root')) {{ setTimeout(run, 40); return; }} const runtimes = globalThis.__NOLOADER_EXTENSION_RUNTIMES__ ??= new Map(); runtimes.get(modId)?.dispose(); document.querySelectorAll('[data-noloader-trusted-style]').forEach(element => {{ if (element.dataset.noloaderTrustedStyle === modId) element.remove(); }}); if (styles) {{ const style = document.createElement('style'); style.dataset.noloaderTrustedStyle = modId; style.textContent = styles; document.head.append(style); }} const controller = new AbortController(); const cleanups = new Set(); const runtime = {{ signal: controller.signal, onDispose(cleanup) {{ if (typeof cleanup !== 'function') throw new TypeError('Cleanup must be a function.'); cleanups.add(cleanup); return () => cleanups.delete(cleanup); }}, dispose() {{ controller.abort(); document.querySelectorAll('[data-noloader-trusted-style]').forEach(element => {{ if (element.dataset.noloaderTrustedStyle === modId) element.remove(); }}); for (const cleanup of cleanups) {{ try {{ Promise.resolve(cleanup()).catch(error => console.error('[NoLoader trusted mod cleanup]', error)); }} catch (error) {{ console.error('[NoLoader trusted mod cleanup]', error); }} }} cleanups.clear(); }} }}; runtimes.set(modId, runtime); const url = URL.createObjectURL(new Blob([source], {{ type: 'text/javascript' }})); import(url).catch(error => console.error('[NoLoader trusted mod]', error)).finally(() => URL.revokeObjectURL(url)); }}; run(); }})()"
+        "(() => {{ const modId = {encoded_id}; const report = error => window.dispatchEvent(new CustomEvent('noloader:trusted-mod-result', {{ detail: {{ runToken: '{run_token}', error }} }})); const source = {encoded_source}; const styles = {encoded_styles}; const run = () => {{ if (!document.querySelector('#root')) {{ setTimeout(run, 40); return; }} const runtimes = globalThis.__NOLOADER_EXTENSION_RUNTIMES__ ??= new Map(); runtimes.get(modId)?.dispose(); document.querySelectorAll('[data-noloader-trusted-style]').forEach(element => {{ if (element.dataset.noloaderTrustedStyle === modId) element.remove(); }}); if (styles) {{ const style = document.createElement('style'); style.dataset.noloaderTrustedStyle = modId; style.textContent = styles; document.head.append(style); }} const controller = new AbortController(); const cleanups = new Set(); const runtime = {{ signal: controller.signal, onDispose(cleanup) {{ if (typeof cleanup !== 'function') throw new TypeError('Cleanup must be a function.'); cleanups.add(cleanup); return () => cleanups.delete(cleanup); }}, dispose() {{ controller.abort(); document.querySelectorAll('[data-noloader-trusted-style]').forEach(element => {{ if (element.dataset.noloaderTrustedStyle === modId) element.remove(); }}); for (const cleanup of cleanups) {{ try {{ Promise.resolve(cleanup()).catch(error => console.error('[NoLoader trusted mod cleanup]', error)); }} catch (error) {{ console.error('[NoLoader trusted mod cleanup]', error); }} }} cleanups.clear(); }} }}; runtimes.set(modId, runtime); const url = URL.createObjectURL(new Blob([source], {{ type: 'text/javascript' }})); import(url).then(module => report(typeof module.activate === 'function' ? 'This extension exports activate(api). Import it with the Standard permission level.' : undefined)).catch(error => {{ console.error('[NoLoader trusted mod]', error); report(String(error?.message ?? error) || 'The extension module failed.'); }}).finally(() => URL.revokeObjectURL(url)); }}; run(); }})()"
     );
     webview
         .eval(&script)
@@ -381,14 +392,10 @@ pub async fn noloader_process_session_start(
         return Err("Enabled extension must declare system.process.".to_string());
     }
     {
-        let sessions = managed_processes()
+        let mut sessions = managed_processes()
             .lock()
             .map_err(|_| "Process session manager is unavailable.".to_string())?;
-        if sessions.len() >= MAX_MANAGED_PROCESSES {
-            return Err(format!(
-                "At most {MAX_MANAGED_PROCESSES} managed processes can be open."
-            ));
-        }
+        reserve_process_slot(&mut sessions, &mod_id)?;
     }
 
     let mut command = tokio::process::Command::new(&request.program);
@@ -428,12 +435,12 @@ pub async fn noloader_process_session_start(
     });
 
     tokio::spawn(write_process_input(stdin, input_rx));
-    tokio::spawn(capture_process_output(
+    let stdout_task = tokio::spawn(capture_process_output(
         stdout,
         "stdout",
         Arc::clone(&output),
     ));
-    tokio::spawn(capture_process_output(
+    let stderr_task = tokio::spawn(capture_process_output(
         stderr,
         "stderr",
         Arc::clone(&output),
@@ -447,6 +454,12 @@ pub async fn noloader_process_session_start(
             }
         };
         let exit_code = result.ok().and_then(|status| status.code());
+        // Collect the remaining output before reporting the exit. A grandchild may keep the
+        // pipes open, so do not wait forever.
+        let _ = tokio::time::timeout(PROCESS_OUTPUT_DRAIN_TIMEOUT, async {
+            let _ = tokio::join!(stdout_task, stderr_task);
+        })
+        .await;
         let _ = status_tx.send(ManagedProcessStatus {
             running: false,
             exit_code,
@@ -456,16 +469,15 @@ pub async fn noloader_process_session_start(
     let mut sessions = managed_processes()
         .lock()
         .map_err(|_| "Process session manager is unavailable.".to_string())?;
-    if sessions.len() >= MAX_MANAGED_PROCESSES {
+    if let Err(error) = reserve_process_slot(&mut sessions, &mod_id) {
         let _ = kill_tx.send(());
-        return Err(format!(
-            "At most {MAX_MANAGED_PROCESSES} managed processes can be open."
-        ));
+        return Err(error);
     }
     sessions.insert(
         session_id.clone(),
         ManagedProcess {
             owner_id: mod_id,
+            started_at: std::time::Instant::now(),
             input: input_tx,
             kill: kill_tx,
             output,
@@ -508,10 +520,12 @@ pub fn noloader_process_session_read(
         bytes += size;
         chunks.push(chunk);
     }
+    // Extensions read until `running` is false, so report the exit with the last output.
+    let running = status.running || !output.chunks.is_empty();
     Ok(ModProcessSessionRead {
         chunks,
-        running: status.running,
-        exit_code: status.exit_code,
+        running,
+        exit_code: if running { None } else { status.exit_code },
     })
 }
 
@@ -548,9 +562,10 @@ pub fn noloader_process_session_close(mod_id: String, session_id: String) -> Res
         let mut sessions = managed_processes()
             .lock()
             .map_err(|_| "Process session manager is unavailable.".to_string())?;
-        let session = sessions
-            .get(&session_id)
-            .ok_or_else(|| "Process session was not found.".to_string())?;
+        // Finished sessions may already have been cleaned up.
+        let Some(session) = sessions.get(&session_id) else {
+            return Ok(());
+        };
         if session.owner_id != mod_id {
             return Err("Process session belongs to another extension.".to_string());
         }
@@ -558,6 +573,34 @@ pub fn noloader_process_session_close(mod_id: String, session_id: String) -> Res
     };
     if let Some(session) = session {
         let _ = session.kill.send(());
+    }
+    Ok(())
+}
+
+/// Enforces the limit per extension. Finished sessions do not count, but the oldest ones are
+/// dropped once an extension leaves too many of them unclosed.
+fn reserve_process_slot(
+    sessions: &mut HashMap<String, ManagedProcess>,
+    mod_id: &str,
+) -> Result<(), String> {
+    let mut running = 0;
+    let mut finished = Vec::new();
+    for (id, session) in sessions.iter().filter(|(_, session)| session.owner_id == mod_id) {
+        if session.status.borrow().running {
+            running += 1;
+        } else {
+            finished.push((session.started_at, id.clone()));
+        }
+    }
+    if running >= MAX_MANAGED_PROCESSES {
+        return Err(format!(
+            "An extension can run at most {MAX_MANAGED_PROCESSES} managed processes at a time."
+        ));
+    }
+    finished.sort();
+    let excess = (finished.len() + 1).saturating_sub(MAX_MANAGED_PROCESSES);
+    for (_, id) in finished.into_iter().take(excess) {
+        sessions.remove(&id);
     }
     Ok(())
 }
@@ -776,14 +819,34 @@ pub async fn noloader_fetch_update_manifest(url: String) -> Result<String, Strin
     String::from_utf8(bytes).map_err(|_| "Update manifest is not valid UTF-8.".to_string())
 }
 
+struct PreparedUpdate {
+    directory_name: String,
+    mod_id: String,
+    staging: tempfile::TempDir,
+}
+
+fn prepared_updates() -> &'static Mutex<HashMap<String, PreparedUpdate>> {
+    static UPDATES: OnceLock<Mutex<HashMap<String, PreparedUpdate>>> = OnceLock::new();
+    UPDATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedUpdateInfo {
+    pub token: String,
+    pub assets: ModAssets,
+}
+
+/// Downloads and unpacks an update next to the installed version. Nothing is replaced until
+/// `noloader_commit_mod_update` is called with the returned token.
 #[tauri::command]
-pub async fn noloader_install_mod_update(
+pub async fn noloader_prepare_mod_update(
     app: AppHandle,
     directory_name: String,
     mod_id: String,
     version: String,
     url: String,
-) -> Result<(), String> {
+) -> Result<PreparedUpdateInfo, String> {
     if !is_valid_mod_id(&mod_id) || !is_valid_directory_name(&directory_name) {
         return Err("Mod update identity is invalid.".to_string());
     }
@@ -809,7 +872,7 @@ pub async fn noloader_install_mod_update(
         return Err("Installed mod ID changed before update.".to_string());
     }
     let (_, mods_directory) = ensure_mod_directories(&app)?;
-    let destination = canonical_child_directory(&mods_directory, &directory_name)?;
+    canonical_child_directory(&mods_directory, &directory_name)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
@@ -907,28 +970,54 @@ pub async fn noloader_install_mod_update(
             }
         }
     }
-    let manifest_text = read_limited_file(
-        &package_root,
-        Path::new("noloader.mod.json"),
-        MAX_MANIFEST_BYTES,
-    )?;
-    let update_manifest: Value = serde_json::from_str(&manifest_text)
+    let assets = read_mod_assets_from(&package_root)?;
+    let update_manifest: Value = serde_json::from_str(&assets.manifest_json)
         .map_err(|error| format!("Updated mod manifest is invalid: {error}"))?;
     if update_manifest.get("id").and_then(Value::as_str) != Some(mod_id.as_str())
         || update_manifest.get("version").and_then(Value::as_str) != Some(version.as_str())
     {
         return Err("Downloaded package ID or version does not match the update feed.".to_string());
     }
-    let frontend = update_manifest
-        .get("entrypoints")
-        .and_then(Value::as_object)
-        .and_then(|entry| entry.get("frontend"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Updated mod manifest has no frontend entry point.".to_string())?;
-    if !is_safe_entry_point(frontend, &[".js", ".mjs"]) {
-        return Err("Updated mod frontend path is unsafe.".to_string());
-    }
-    let _ = read_limited_file(&package_root, Path::new(frontend), MAX_MOD_ASSET_BYTES)?;
+    let token = uuid::Uuid::new_v4().to_string();
+    prepared_updates()
+        .lock()
+        .map_err(|_| "Prepared updates are unavailable.".to_string())?
+        .insert(
+            token.clone(),
+            PreparedUpdate {
+                directory_name,
+                mod_id,
+                staging,
+            },
+        );
+    Ok(PreparedUpdateInfo { token, assets })
+}
+
+fn take_prepared_update(token: &str) -> Result<Option<PreparedUpdate>, String> {
+    Ok(prepared_updates()
+        .lock()
+        .map_err(|_| "Prepared updates are unavailable.".to_string())?
+        .remove(token))
+}
+
+#[tauri::command]
+pub fn noloader_discard_mod_update(token: String) -> Result<(), String> {
+    take_prepared_update(&token).map(drop)
+}
+
+#[tauri::command]
+pub fn noloader_commit_mod_update(app: AppHandle, token: String) -> Result<(), String> {
+    let PreparedUpdate {
+        directory_name,
+        mod_id,
+        staging,
+    } = take_prepared_update(&token)?
+        .ok_or_else(|| "The prepared update is no longer available.".to_string())?;
+    let package_root = staging.path().join("package");
+    // Listing the folder during the swap would treat the extension as removed.
+    let _guard = lock_mod_state()?;
+    let (_, mods_directory) = ensure_mod_directories(&app)?;
+    let destination = canonical_child_directory(&mods_directory, &directory_name)?;
     let backup = mods_directory.join(format!(".update-backup-{}", mod_id));
     if backup.exists() {
         fs::remove_dir_all(&backup)
@@ -955,6 +1044,10 @@ struct NoLoaderSettings {
     safe_mode: bool,
     #[serde(default)]
     disabled_mod_directories: Vec<String>,
+    /// Folders the user has enabled. Missing in settings of older versions, where every
+    /// folder that was not disabled counted as enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enabled_mod_directories: Option<Vec<String>>,
     #[serde(default)]
     mod_trust_levels: HashMap<String, String>,
     #[serde(flatten)]
@@ -967,24 +1060,68 @@ impl Default for NoLoaderSettings {
             schema_version: 1,
             safe_mode: false,
             disabled_mod_directories: Vec::new(),
+            enabled_mod_directories: None,
             mod_trust_levels: HashMap::new(),
             extra: Map::new(),
         }
     }
 }
 
+impl NoLoaderSettings {
+    fn is_enabled(&self, directory: &str) -> bool {
+        let contains = |list: &Vec<String>| list.iter().any(|entry| entry == directory);
+        !contains(&self.disabled_mod_directories)
+            && self.enabled_mod_directories.as_ref().map_or(true, contains)
+    }
+
+    fn set_enabled(&mut self, directory: &str, enabled: bool) {
+        self.disabled_mod_directories.retain(|entry| entry != directory);
+        if let Some(list) = self.enabled_mod_directories.as_mut() {
+            list.retain(|entry| entry != directory);
+        }
+        let list = if enabled {
+            self.enabled_mod_directories.as_mut()
+        } else {
+            Some(&mut self.disabled_mod_directories)
+        };
+        if let Some(list) = list {
+            list.push(directory.to_string());
+            list.sort();
+        }
+    }
+
+    /// Forgets the choices for removed folders, so that another extension copied under the same
+    /// name later does not inherit them. Returns whether anything changed.
+    fn sync_with_folders(&mut self, folders: &std::collections::BTreeSet<String>) -> bool {
+        let mut changed = false;
+        if self.enabled_mod_directories.is_none() {
+            let enabled = folders.iter().filter(|name| self.is_enabled(name)).cloned().collect();
+            self.enabled_mod_directories = Some(enabled);
+            changed = true;
+        }
+        let lists = self
+            .enabled_mod_directories
+            .iter_mut()
+            .chain(std::iter::once(&mut self.disabled_mod_directories));
+        for list in lists {
+            let before = list.len();
+            list.retain(|name| folders.contains(name));
+            changed |= list.len() != before;
+        }
+        let before = self.mod_trust_levels.len();
+        self.mod_trust_levels.retain(|name, _| folders.contains(name));
+        changed | (self.mod_trust_levels.len() != before)
+    }
+}
+
 #[tauri::command]
 pub fn noloader_list_mods(app: AppHandle) -> Result<ModDirectorySnapshot, String> {
+    let _guard = lock_mod_state()?;
     let (data_directory, mods_directory) = ensure_mod_directories(&app)?;
-    let (settings, settings_error) = match read_settings(&data_directory) {
+    let (mut settings, settings_error) = match read_settings(&data_directory) {
         Ok(settings) => (settings, None),
         Err(error) => (NoLoaderSettings::default(), Some(error)),
     };
-    let disabled = settings
-        .disabled_mod_directories
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>();
-
     let mut directories = Vec::new();
     for entry in fs::read_dir(&mods_directory)
         .map_err(|error| format!("Could not list the NoLoader mods directory: {error}"))?
@@ -994,11 +1131,25 @@ pub fn noloader_list_mods(app: AppHandle) -> Result<ModDirectorySnapshot, String
                 "The NoLoader mods directory contains more than {MAX_MOD_DIRECTORIES} entries."
             ));
         }
-        directories.push(
-            entry.map_err(|error| format!("Could not read a mods directory entry: {error}"))?,
-        );
+        let entry =
+            entry.map_err(|error| format!("Could not read a mods directory entry: {error}"))?;
+        if !is_staging_directory(&entry.file_name().to_string_lossy()) {
+            directories.push(entry);
+        }
     }
     directories.sort_by_key(|entry| entry.file_name().to_string_lossy().to_lowercase());
+
+    if settings_error.is_none() {
+        let folders = directories
+            .iter()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        if settings.sync_with_folders(&folders) {
+            if let Err(error) = write_settings(&data_directory, &settings) {
+                log::warn!("[NoLoader] {error}");
+            }
+        }
+    }
 
     let mut entries = Vec::new();
     let mut total_manifest_bytes = 0usize;
@@ -1058,11 +1209,14 @@ pub fn noloader_list_mods(app: AppHandle) -> Result<ModDirectorySnapshot, String
             continue;
         }
         total_manifest_bytes += manifest_json.len();
-        let enabled = !disabled.contains(&directory);
+        let enabled = settings.is_enabled(&directory);
+        let is_new = !enabled && !settings.disabled_mod_directories.contains(&directory);
         let trust_level = settings
             .mod_trust_levels
             .get(&directory)
             .filter(|level| matches!(level.as_str(), "standard" | "high"))
+            // Imported folders are named after the extension ID, and trust belongs to that ID.
+            .filter(|_| manifest_id(&manifest_json).as_deref() == Some(directory.as_str()))
             .cloned()
             .unwrap_or_else(|| "standard".to_string());
         entries.push(ModDirectoryEntry {
@@ -1070,6 +1224,7 @@ pub fn noloader_list_mods(app: AppHandle) -> Result<ModDirectorySnapshot, String
             manifest_json: Some(manifest_json),
             error: None,
             enabled,
+            is_new,
             trust_level,
         });
     }
@@ -1092,17 +1247,11 @@ pub fn noloader_set_mod_enabled(
         return Err("Mod folder name is invalid.".to_string());
     }
 
+    let _guard = lock_mod_state()?;
     let (data_directory, mods_directory) = ensure_mod_directories(&app)?;
     canonical_child_directory(&mods_directory, &directory_name)?;
     let mut settings = read_settings(&data_directory)?;
-    settings
-        .disabled_mod_directories
-        .retain(|directory| directory != &directory_name);
-    if !enabled {
-        settings.disabled_mod_directories.push(directory_name);
-        settings.disabled_mod_directories.sort();
-        settings.disabled_mod_directories.dedup();
-    }
+    settings.set_enabled(&directory_name, enabled);
     write_settings(&data_directory, &settings)
 }
 
@@ -1168,13 +1317,12 @@ pub fn noloader_import_mod_folder(
     if destination.exists() {
         return Err(format!("A mod folder named {mod_id} already exists."));
     }
+    let _guard = lock_mod_state()?;
     let mut settings = read_settings(&data_directory)?;
     settings
         .mod_trust_levels
         .insert(mod_id.to_string(), request.trust_level);
-    settings
-        .disabled_mod_directories
-        .retain(|directory| directory != mod_id);
+    settings.set_enabled(mod_id, true);
     fs::rename(temp_dir.path(), &destination)
         .map_err(|error| format!("Could not install mod: {error}"))?;
     if let Err(error) = write_settings(&data_directory, &settings) {
@@ -1255,6 +1403,7 @@ fn copy_mod_folder_contents(
 
 #[tauri::command]
 pub fn noloader_set_safe_mode(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let _guard = lock_mod_state()?;
     let (data_directory, _) = ensure_mod_directories(&app)?;
     let mut settings = read_settings(&data_directory)?;
     settings.safe_mode = enabled;
@@ -1369,12 +1518,15 @@ pub fn noloader_read_mod_assets(
     if settings.safe_mode {
         return Err("NoLoader safe mode is active; extensions cannot be started.".to_string());
     }
-    if settings.disabled_mod_directories.contains(&directory_name) {
+    if !settings.is_enabled(&directory_name) {
         return Err("This extension is disabled in NoLoader settings.".to_string());
     }
-    let mod_directory = canonical_child_directory(&mods_directory, &directory_name)?;
+    read_mod_assets_from(&canonical_child_directory(&mods_directory, &directory_name)?)
+}
+
+fn read_mod_assets_from(mod_directory: &Path) -> Result<ModAssets, String> {
     let manifest_json = read_limited_file(
-        &mod_directory,
+        mod_directory,
         Path::new("noloader.mod.json"),
         MAX_MANIFEST_BYTES,
     )?;
@@ -1394,7 +1546,7 @@ pub fn noloader_read_mod_assets(
         );
     }
     let frontend_source = read_limited_file(
-        &mod_directory,
+        mod_directory,
         Path::new(frontend_path),
         MAX_MOD_ASSET_BYTES,
     )?;
@@ -1402,7 +1554,7 @@ pub fn noloader_read_mod_assets(
     let styles = match entrypoints.get("styles") {
         None | Some(Value::Null) => None,
         Some(Value::String(path)) if is_safe_entry_point(path, &[".css"]) => Some(
-            read_limited_file(&mod_directory, Path::new(path), MAX_MOD_ASSET_BYTES)?,
+            read_limited_file(mod_directory, Path::new(path), MAX_MOD_ASSET_BYTES)?,
         ),
         Some(Value::String(_)) => {
             return Err("Manifest stylesheet is not a safe relative CSS path.".to_string());
@@ -1752,8 +1904,31 @@ fn invalid_entry(directory: String, error: String) -> ModDirectoryEntry {
         manifest_json: None,
         error: Some(error),
         enabled: false,
+        is_new: false,
         trust_level: "standard".to_string(),
     }
+}
+
+/// Guards the settings file and swaps inside the mods folder.
+fn lock_mod_state() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    static MOD_STATE_LOCK: Mutex<()> = Mutex::new(());
+    MOD_STATE_LOCK
+        .lock()
+        .map_err(|_| "NoLoader settings are unavailable after a previous error.".to_string())
+}
+
+/// Folders of a running import or update. Leftover update backups stay visible.
+fn is_staging_directory(name: &str) -> bool {
+    name.starts_with(".import-")
+        || (name.starts_with(".update-") && !name.starts_with(".update-backup-"))
+}
+
+fn manifest_id(manifest_json: &str) -> Option<String> {
+    serde_json::from_str::<Value>(manifest_json)
+        .ok()?
+        .get("id")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 static MOD_STORAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1924,4 +2099,53 @@ mod tests {
             Some("kept")
         );
     }
+
+    #[test]
+    fn copied_extensions_stay_off_until_enabled_and_removed_ones_are_forgotten() {
+        let folders = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        // Settings of an older version: everything that was not disabled keeps running.
+        let mut settings: NoLoaderSettings = serde_json::from_str(
+            r#"{"schemaVersion":1,"disabledModDirectories":["b"],"modTrustLevels":{"a":"high"}}"#,
+        )
+        .expect("settings should parse");
+        assert!(settings.sync_with_folders(&folders(&["a", "b"])));
+        assert!(settings.is_enabled("a") && !settings.is_enabled("b"));
+        assert!(!settings.sync_with_folders(&folders(&["a", "b", "new"])));
+        assert!(!settings.is_enabled("new"));
+        settings.set_enabled("new", true);
+        assert!(settings.is_enabled("new"));
+        // "a" is deleted and later replaced by something else with the same name.
+        assert!(settings.sync_with_folders(&folders(&["b", "new"])));
+        settings.sync_with_folders(&folders(&["a", "b", "new"]));
+        assert!(!settings.is_enabled("a") && settings.mod_trust_levels.is_empty());
+        assert!(settings.is_enabled("new") && !settings.is_enabled("b"));
+    }
+
+    fn session(owner: &str, running: bool) -> super::ManagedProcess {
+        super::ManagedProcess {
+            owner_id: owner.to_string(),
+            started_at: std::time::Instant::now(),
+            input: tokio::sync::mpsc::channel(1).0,
+            kill: tokio::sync::mpsc::unbounded_channel().0,
+            output: Default::default(),
+            status: tokio::sync::watch::channel(super::ManagedProcessStatus {
+                running,
+                exit_code: None,
+            })
+            .1,
+        }
+    }
+
+    #[test]
+    fn process_limit_counts_only_running_sessions_of_the_same_extension() {
+        let mut sessions = std::collections::HashMap::new();
+        for index in 0..super::MAX_MANAGED_PROCESSES {
+            sessions.insert(format!("other-{index}"), session("org.example.other", true));
+            sessions.insert(format!("done-{index:02}"), session("org.example.mod", false));
+        }
+        assert!(super::reserve_process_slot(&mut sessions, "org.example.mod").is_ok());
+        assert!(!sessions.contains_key("done-00") && sessions.contains_key("done-01"));
+        assert!(super::reserve_process_slot(&mut sessions, "org.example.other").is_err());
+    }
+
 }

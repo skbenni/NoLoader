@@ -12,6 +12,7 @@ import {
 import { resolveDependencies } from "./core/dependency-resolver.ts";
 import { validateModNavigation, validateModPage } from "./core/ui-extension.ts";
 import { validateModStyles } from "./core/style-extension.ts";
+import { checkModUpdate } from "./core/update-check.ts";
 import { isValidModEventName, serializeModEventPayload } from "./core/events.ts";
 import { createModWorkerBootstrap } from "./runtime/mod-worker.ts";
 
@@ -26,6 +27,29 @@ test("manifest parser accepts a complete version 1 manifest", () => {
   assert.equal(result.manifest.id, "org.example.demo");
   assert.deepEqual(result.manifest.dependencies, []);
   assert.deepEqual(result.manifest.permissions, []);
+});
+
+test("styles may use properties that end in behavior", () => {
+  assert.equal(validateModStyles(".a{scroll-behavior:smooth;overscroll-behavior: contain}").ok, true);
+  assert.equal(validateModStyles(".a{behavior:x}").ok, false);
+  assert.equal(validateModStyles("behavior :x").ok, false);
+});
+
+test("updates are checked before they replace the installed version", () => {
+  const installed = manifest("org.example.demo");
+  const check = (changes: Record<string, unknown>, styles: string | null = null) =>
+    checkModUpdate({
+      installed,
+      manifestJson: JSON.stringify({ ...installed, version: "9.0.0", ...changes }),
+      styles,
+      runtime,
+    });
+  assert.deepEqual(check({}).addedPermissions, []);
+  assert.deepEqual(check({ permissions: ["system.files"] }).addedPermissions, ["system.files"]);
+  assert.throws(() => check({ launcherVersions: ["99.0.0"] }), /Does not support launcher version/);
+  assert.throws(() => check({ apiVersion: 2 }), /Requires NoLoader API 2/);
+  assert.throws(() => check({ unknownField: true }), /manifest is invalid/);
+  assert.throws(() => check({}, "@import 'x'"), /Styles may not import/);
 });
 
 test("the SDK example ships a valid NoLoader manifest", () => {

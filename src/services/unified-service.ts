@@ -44,7 +44,20 @@ class UnifiedService {
     }
 
     static async checkModUpdates(request: UnifiedUpdateCheckRequest, cacheBehaviour?: CacheBehaviour): Promise<UnifiedUpdateCheckResponse> {
-        if (Object.values(request.hash_platforms ?? {}).includes(ModPlatform.CurseForge)) requireCurseForgeEnabled();
+        if (!getModFeature("curseforge.integration")) {
+            const platforms = request.hash_platforms ?? {};
+            const hashes = request.hashes.filter((hash) => platforms[hash] !== ModPlatform.CurseForge);
+            if (hashes.length === 0) return { updates: {} };
+            const kept = new Set(hashes);
+            const keep = <T>(map: Record<string, T> | undefined) =>
+                map && Object.fromEntries(Object.entries(map).filter(([hash]) => kept.has(hash)));
+            request = {
+                ...request,
+                hashes,
+                hash_platforms: keep(request.hash_platforms),
+                hash_fingerprints: keep(request.hash_fingerprints),
+            };
+        }
         return invoke<UnifiedUpdateCheckResponse>("check_mod_updates_unified_command", { request, cacheBehaviour });
     }
 
@@ -90,8 +103,23 @@ class UnifiedService {
     static async switchContentVersions(
         payloads: SwitchContentVersionPayload[]
     ): Promise<BatchUpdateResult> {
-        if (payloads.some(({ new_version_details }) => new_version_details.source === ModPlatform.CurseForge)) requireCurseForgeEnabled();
-        return invoke<BatchUpdateResult>("update_contents_from_profile", { payloads });
+        if (getModFeature("curseforge.integration")) {
+            return invoke<BatchUpdateResult>("update_contents_from_profile", { payloads });
+        }
+        // The result refers to positions in `payloads`, so map them back after filtering.
+        const isBlocked = (payload: SwitchContentVersionPayload) =>
+            payload.new_version_details.source === ModPlatform.CurseForge;
+        const slots = payloads.map((_, slot) => slot);
+        const allowed = slots.filter((slot) => !isBlocked(payloads[slot]));
+        const blocked = slots.filter((slot) => isBlocked(payloads[slot]));
+        if (allowed.length === 0) return { applied: [], failed: blocked };
+        const result = await invoke<BatchUpdateResult>("update_contents_from_profile", {
+            payloads: allowed.map((slot) => payloads[slot]),
+        });
+        return {
+            applied: result.applied.map((index) => allowed[index]),
+            failed: [...result.failed.map((index) => allowed[index]), ...blocked],
+        };
     }
 
     static async switchModpackVersion(request: ModpackSwitchRequest): Promise<ModpackSwitchResponse> {
